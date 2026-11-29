@@ -356,14 +356,11 @@ public class GameSaveController : MonoBehaviour
     {
         SaveData data = pendingLoadData;
         pendingLoadData = null;
-
-        // Đợi các Start() hiện tại hoàn tất:
-        // PlayerHealth, PlayerLevelStats, GameScore, WaveManager...
         yield return null;
 
         if (waveManager == null)
         {
-            Debug.LogError("Cannot start game: WaveManager is missing.");
+            ReturnToMenuAfterStartupFailure("Cannot start game: WaveManager is missing.");
             yield break;
         }
 
@@ -371,30 +368,30 @@ public class GameSaveController : MonoBehaviour
         {
             if (!ApplySaveData(data))
             {
-                Debug.LogError("Load failed. Waves were not started.");
-                Time.timeScale = 0f;
+                ReturnToMenuAfterStartupFailure("Cannot restore this checkpoint. Check the Console.");
                 yield break;
             }
-
             Debug.Log("Game loaded successfully.");
         }
-
         else
         {
-            // Wait without WaitForSeconds: HTTP must work even when timeScale is zero.
             Time.timeScale = 0f;
             var cloud = CloudSaveClient.Instance;
             while (cloud.Busy) yield return null;
+
             bool ready = false;
             bool finished = false;
             cloud.BeginNewRun(ok => { ready = ok; finished = true; });
             while (!finished) yield return null;
+
             if (!ready)
             {
-                Debug.LogError("Server initialization failed. Fix the error and choose New Game again.");
+                ReturnToMenuAfterStartupFailure("Server initialization failed: " + cloud.Status);
                 yield break;
             }
-            SaveGame(); // Initial checkpoint replaces the previous slot only after explicit New Game.
+
+            // BeginNewRun reads the slot revision and creates a new run ID in memory.
+            // Keep the existing checkpoint until a manual save or a wave-completion autosave.
         }
 
         if (waveManager.NextWaveNumber > waveManager.TotalWaves)
@@ -408,4 +405,11 @@ public class GameSaveController : MonoBehaviour
         waveManager.StartWaves();
     }
 
+    private void ReturnToMenuAfterStartupFailure(string message)
+    {
+        Debug.LogError(message);
+        Time.timeScale = 1f;
+        SceneManager.LoadScene("Main Menu", LoadSceneMode.Single);
+    }
 }
+

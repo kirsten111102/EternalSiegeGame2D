@@ -157,7 +157,8 @@ public class WaveManager : MonoBehaviour
             IsWaveActive = true;
             currentWaveBaseEnemyXP = 0;
 
-            // UpdateWaveText();
+            if (waveText != null)
+                waveText.text = $"Wave {waveNumber}/{totalWaves}";
 
             // Record wave start time
             waveStartTime = Time.time;
@@ -310,3 +311,4 @@ public class WaveManager : MonoBehaviour
         }
     }
 }
+
