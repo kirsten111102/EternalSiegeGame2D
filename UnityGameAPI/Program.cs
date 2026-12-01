@@ -7,15 +7,21 @@ using MySqlConnector;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Cấu hình kết nối MySQL.
-// Thay YOUR_MYSQL_PASSWORD bằng mật khẩu MySQL của bạn.
-string connectionString =
-    "Server=localhost;" +
-    "Port=3306;" +
-    "Database=eternal_siege;" +
-    "User ID=root;" +
-    "Password=120901;" +
-    "Connection Timeout=5;";
+// MySQL credentials stay on the API host, outside version control. Prefer the
+// project/host configuration, then the copy beside the executable when launched
+// from another working directory.
+string localSettingsPath = Path.Combine(builder.Environment.ContentRootPath, "appsettings.Local.json");
+if (!File.Exists(localSettingsPath))
+    localSettingsPath = Path.Combine(AppContext.BaseDirectory, "appsettings.Local.json");
+builder.Configuration.AddJsonFile(localSettingsPath, optional: true, reloadOnChange: false);
+string connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__GameDatabase")
+    ?? builder.Configuration.GetConnectionString("GameDatabase")
+    ?? throw new InvalidOperationException("Configure ConnectionStrings__GameDatabase or appsettings.Local.json.");
+
+// ASPNETCORE_URLS / --urls can configure LAN or hosted deployment without recompiling.
+if (string.IsNullOrWhiteSpace(builder.Configuration["urls"]))
+    builder.WebHost.UseUrls("http://localhost:9999");
+builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 524288);
 
 var app = builder.Build();
 
@@ -24,7 +30,7 @@ app.UseStaticFiles();
 
 // ======================================================
 // GET /api/leaderboard
-// Đọc bảng xếp hạng từ view v_leaderboard.
+// Top 10 người chơi, mỗi người lấy kết quả tốt nhất.
 // Unity yêu cầu JSON có thuộc tính "attempts".
 // ======================================================
 app.MapGet("/api/leaderboard", async () =>
@@ -37,9 +43,20 @@ app.MapGet("/api/leaderboard", async () =>
         await connection.OpenAsync();
 
         const string sql = """
-            SELECT `rank`, `name`, level, score
-            FROM v_leaderboard
-            ORDER BY `rank`
+            WITH best_results AS (
+                SELECT r.id, r.player_id, r.level, r.score,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY r.player_id
+                           ORDER BY r.score DESC, r.level DESC, r.id ASC
+                       ) AS player_result_rank
+                FROM game_results r
+            )
+            SELECT ROW_NUMBER() OVER (ORDER BY r.score DESC, r.level DESC, r.id ASC) AS `rank`,
+                   p.display_name AS `name`, r.level, r.score, r.player_id
+            FROM best_results r
+            INNER JOIN players p ON p.id = r.player_id
+            WHERE r.player_result_rank = 1
+            ORDER BY r.score DESC, r.level DESC, r.id ASC
             LIMIT 10;
             """;
 
@@ -58,7 +75,8 @@ app.MapGet("/api/leaderboard", async () =>
                 rank = checked((int)reader.GetInt64(0)),
                 name = reader.GetString(1),
                 level = reader.GetInt32(2),
-                score = reader.GetInt32(3)
+                score = reader.GetInt32(3),
+                playerId = reader.GetInt64(4)
             });
         }
 
@@ -94,7 +112,7 @@ app.MapGamePersistenceEndpoints(connectionString);
 
 // Địa chỉ phải khớp với ServerConfig.ApiBaseUrl phía Unity:
 // http://localhost:9999/api
-app.Run("http://localhost:9999");
+app.Run();
 
 // Model dùng cho endpoint POST /api/scores.
 public record ScoreEntry(

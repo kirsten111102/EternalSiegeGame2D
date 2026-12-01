@@ -1,148 +1,99 @@
 using System;
 using System.Collections;
-using System.Text;
 using UnityEngine;
 using UnityEngine.Networking;
 
 public class NetworkManager : MonoBehaviour
 {
-    private string apiBaseUrl => ServerConfig.ApiBaseUrl;
-
     public event Action<LeaderboardResponse> LeaderboardLoaded;
     public event Action<string> LeaderboardFailed;
+    public bool IsLocalOnly { get; private set; } = true;
+    private bool loading;
+    private bool refreshAgain;
+    private bool requested;
+    private float nextRefreshAt;
 
-    // GET: Load leaderboard
+    private void OnEnable() { CloudSaveClient.ScoreUploaded += LoadLeaderboard; }
+    private void OnDisable()
+    {
+        CloudSaveClient.ScoreUploaded -= LoadLeaderboard;
+        StopAllCoroutines();
+        loading = false;
+        refreshAgain = false;
+        requested = false;
+    }
+
+    private void Update()
+    {
+        // Refresh an opened leaderboard after connectivity changes, without new UI.
+        if (requested && !loading && Time.unscaledTime >= nextRefreshAt) LoadLeaderboard();
+    }
+
     public void LoadLeaderboard()
     {
+        if (!isActiveAndEnabled) return;
+        requested = true;
+        nextRefreshAt = Time.unscaledTime + 10f;
+        if (loading) { refreshAgain = true; return; }
+        loading = true;
         StartCoroutine(GetLeaderboard());
     }
 
     private IEnumerator GetLeaderboard()
     {
-        string url = apiBaseUrl.TrimEnd('/') + "/leaderboard";
-        using UnityWebRequest request = UnityWebRequest.Get(url);
-        request.timeout = 15;
-        yield return request.SendWebRequest();
-        if (request.result != UnityWebRequest.Result.Success)
+        do
         {
-            Debug.LogError(
-                $"Leaderboard request failed " +
-                $"(HTTP {request.responseCode}): {request.error}"
-            );
-            LeaderboardFailed?.Invoke(
-                "Không thể tải bảng xếp hạng. Vui lòng thử lại."
-            );
-            yield break;
-        }
-
-        string json = request.downloadHandler.text;
-        LeaderboardResponse response = null;
-        try
-        {
-            response = JsonUtility.FromJson<LeaderboardResponse>(json);
-        }
-        catch (Exception exception)
-        {
-            Debug.LogError(
-                "Cannot parse leaderboard JSON: " + exception.Message
-            );
-        }
-        if (response == null || response.attempts == null)
-        {
-            Debug.LogError(
-                "Invalid leaderboard response. " +
-                "Expected a JSON object containing 'attempts'."
-            );
-            LeaderboardFailed?.Invoke(
-                "Dữ liệu bảng xếp hạng không hợp lệ."
-            );
-            yield break;
-        }
-        foreach (LeaderboardEntry entry in response.attempts)
-        {
-            if (entry == null ||
-                entry.rank < 1 ||
-                string.IsNullOrWhiteSpace(entry.name) ||
-                entry.level < 1 ||
-                entry.level > 99 ||
-                entry.score < 0)
+            refreshAgain = false;
+            if (IsLocalOnly) ShowPersonalScore();
+            using (var request = UnityWebRequest.Get(ServerConfig.ApiBaseUrl + "/leaderboard"))
             {
-                LeaderboardFailed?.Invoke(
-                    "Dữ liệu một hàng trong bảng xếp hạng không hợp lệ."
-                );
-                yield break;
+                request.timeout = ServerConfig.RequestTimeoutSeconds;
+                yield return request.SendWebRequest();
+                LeaderboardResponse response = null;
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    try { response = JsonUtility.FromJson<LeaderboardResponse>(request.downloadHandler.text); }
+                    catch (Exception) { }
+                }
+                if (Valid(response))
+                {
+                    IsLocalOnly = false;
+                    foreach (var entry in response.attempts)
+                        if (entry.playerId == ServerConfig.PlayerId)
+                            CloudSaveClient.Instance.RecordPersonalScore(entry.level, entry.score, entry.name);
+                    LeaderboardLoaded?.Invoke(response);
+                }
+                else
+                {
+                    // Never show other players from an old cached server response.
+                    ShowPersonalScore();
+                    LeaderboardFailed?.Invoke("Không kết nối server — chỉ hiển thị điểm của bạn.");
+                }
             }
-            Debug.Log(
-                $"Rank: {entry.rank} | " +
-                $"Name: {entry.name} | " +
-                $"Level: {entry.level} | " +
-                $"Score: {entry.score}"
-            );
-        }
-        LeaderboardLoaded?.Invoke(response);
+        } while (refreshAgain);
+        loading = false;
     }
 
-    // POST: Submit a new score
-    private IEnumerator PostScore(
-     long playerId,
-     string runId,
-     int level,
-     int score)
+    private void ShowPersonalScore()
     {
-        string url = apiBaseUrl.TrimEnd('/') + "/scores";
-
-        ScoreRequest scoreRequest = new()
-        {
-            playerId = playerId,
-            runId = runId,
-            level = level,
-            score = score
-        };
-
-        string json = JsonUtility.ToJson(scoreRequest);
-        byte[] body = Encoding.UTF8.GetBytes(json);
-
-        using UnityWebRequest request = new(url, "POST");
-
-        request.uploadHandler = new UploadHandlerRaw(body);
-        request.downloadHandler = new DownloadHandlerBuffer();
-        request.timeout = 15;
-
-        request.SetRequestHeader("Content-Type", "application/json");
-
-        yield return request.SendWebRequest();
-
-        if (request.result != UnityWebRequest.Result.Success)
-        {
-            Debug.LogError(
-                $"Save score failed (HTTP {request.responseCode}): " +
-                $"{request.error}\n{request.downloadHandler.text}"
-            );
-
-            yield break;
-        }
-
-        Debug.Log(request.downloadHandler.text);
-        Debug.Log("Score saved successfully!");
+        IsLocalOnly = true;
+        var score = FindFirstObjectByType<GameScore>();
+        var xp = FindFirstObjectByType<GameXP>();
+        if (score != null)
+            CloudSaveClient.Instance.RecordPersonalScore(xp != null ? xp.CurrentLevel : 1, score.Score);
+        LeaderboardLoaded?.Invoke(CloudSaveClient.Instance.GetPersonalLeaderboard());
     }
 
-    public void SendScore(
-        long playerId,
-        string runId,
-        int level,
-        int score)
+    private static bool Valid(LeaderboardResponse response)
     {
-        if (playerId <= 0 ||
-            !Guid.TryParse(runId, out Guid parsedRunId) ||
-            parsedRunId == Guid.Empty ||
-            level < 1 ||
-            level > 99 ||
-            score < 0)
-        {
-            Debug.LogWarning("Cannot send score: Invalid score data.");
-            return;
-        }
-
-        StartCoroutine(PostScore(playerId, runId, level, score));
+        if (response == null || response.attempts == null) return false;
+        foreach (var entry in response.attempts)
+            if (entry == null || entry.rank < 1 || string.IsNullOrWhiteSpace(entry.name) ||
+                entry.level < 1 || entry.level > 99 || entry.score < 0) return false;
+        return true;
     }
+
+    public void SendScore(long playerId, string runId, int level, int score) =>
+        CloudSaveClient.Instance.EnqueueResult(new ScoreRequest
+        { playerId = playerId, runId = runId, level = level, score = score });
 }

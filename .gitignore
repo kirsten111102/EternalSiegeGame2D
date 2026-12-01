@@ -45,3 +45,8 @@ AddressableAssetsData/*/*.bin*
 .env
 .env.*
 !.env.example
+/UnityGameAPI/appsettings.Local.json
+/UnityGameAPI/bin/
+!/UnityGameAPI/UnityGameAPI.csproj
+/Tests/**/bin/
+!/Tests/**/*.csproj

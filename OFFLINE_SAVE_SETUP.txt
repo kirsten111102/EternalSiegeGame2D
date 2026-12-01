@@ -1,0 +1,107 @@
+ETERNAL SIEGE — SAVE/LOAD OFFLINE VÀ SERVER
+
+Dự án: D:\Workspace\Project\EternalSiegeGame2D
+
+HÀNH VI HIỆN TẠI
+
+Không tạo thêm panel hoặc nút. Panel Save/Cloud/Offline cũ đã được gỡ.
+Sử dụng các nút New Game, Save Game, Load Game và Leaderboard hiện có.
+
+1. New Game và Restart bắt đầu ngay, không cần server.
+2. Save luôn ghi checkpoint vào local trước. Khi API hoạt động, game gửi thêm bản save lên server. Gửi lỗi thì dữ liệu vẫn giữ trên máy và tự thử lại trong nền, kể cả sau khi mở lại game.
+3. Load thử server trước; thành công thì lưu bản sao xuống local và áp dụng vào game. Nếu server không kết nối được, trả về dữ liệu lỗi hoặc chưa có checkpoint có thể tiếp tục, game dùng local hợp lệ. Thời gian chờ request mặc định là 5 giây; nếu đang đồng bộ thì chờ request đó kết thúc trước khi tải.
+4. Leaderboard offline chỉ có một dòng điểm cao nhất của người chơi. Điểm vẫn giữ sau khi đã gửi server. Hồ sơ mới hiển thị điểm 0; không dùng cache điểm của người khác.
+5. Leaderboard online hiển thị tối đa 10 người chơi có điểm cao nhất. Mỗi người chỉ xuất hiện một lần, lấy kết quả tốt nhất theo điểm, rồi level; khi vẫn bằng nhau thì ưu tiên kết quả có ID nhỏ hơn. Người chơi chỉ xuất hiện trên bảng online nếu nằm trong top 10. Không thêm panel hay nút.
+6. Kết quả cuối trận được lưu vào hàng đợi local lúc Game Over/hoàn thành chiến dịch. Game tự gửi khi kết nối lại và tải lại leaderboard sau khi gửi thành công. Leaderboard được yêu cầu cập nhật định kỳ 10 giây để nhận thay đổi kết nối.
+
+KẾT NỐI VÀ KHÁC BIỆT GIỮA HAI BẢN SAVE
+
+- Kiểm tra kết nối bằng request tới API. Có Internet nhưng API/database lỗi thì vẫn dùng local.
+- Bản local đang chờ gửi tự đồng bộ khi kết nối lại. Nếu phiên bản server khác, game giữ bản dự phòng server, lấy revision mới và thử gửi lại local; không cần thao tác thêm.
+- Load chọn server khi tải được và giữ bản dự phòng local trước khi thay thế. Nếu có Save mới trong lúc tải thì bản local mới được giữ.
+- Đồng bộ nền có thể đưa checkpoint offline lên server trước lần Load tiếp theo. Khi đó server chứa chính checkpoint vừa đồng bộ.
+- operationId giúp nhận diện request gửi lại sau mất phản hồi, tránh ghi trùng checkpoint/điểm.
+
+QUY TẮC CHECKPOINT ĐƯỢC GIỮ
+
+- Chỉ save giữa các wave và sau khi chọn xong nâng cấp. SaveData chưa lưu enemy đang sống/lịch spawn nên chưa hỗ trợ save giữa wave.
+- Tự lưu sau wave và sau khi hoàn thành các lựa chọn nâng cấp.
+- Không tiếp tục run đã kết thúc; New Game tạo runId mới.
+- Database vẫn giữ kết quả từng run đã hoàn thành. API leaderboard chọn kết quả tốt nhất của mỗi người để xếp top 10; không xóa lịch sử trận.
+- Load khôi phục vị trí player, máu, số lần chết/thời gian hồi sinh, XP/bonus, điểm, core, turret và wave tiếp theo.
+
+DỮ LIỆU TRONG BẢN BUILD WINDOWS
+
+Với cấu hình hiện tại, thư mục thường là:
+%USERPROFILE%\AppData\LocalLow\DefaultCompany\ETERNAL-SIEGE
+
+Game tạo server-config.json ở đây khi chạy lần đầu.
+Trong profiles\<mã hồ sơ>\:
+- savegame.json: checkpoint, revision, request/kết quả chờ gửi, điểm cá nhân.
+- savegame.json.bak: bản dự phòng.
+- local-before-cloud-*.json / cloud-before-replace-*.json: bản dự phòng trước khi thay thế local/server.
+
+Local được ghi qua file tạm, flush, thay file chính và giữ backup. Checksum phát hiện dữ liệu hỏng; nếu file chính hỏng sẽ thử .bak.
+leaderboard-cache.json của bản thử nghiệm cũ không còn được đọc.
+Mỗi API URL + PlayerId có thư mục riêng. Đổi cấu hình sẽ đổi hồ sơ local đang dùng, không xóa hồ sơ cũ.
+
+CẤU HÌNH KẾT NỐI
+
+Ví dụ server-config.json:
+{
+  "apiBaseUrl": "http://localhost:9999/api",
+  "playerId": 10,
+  "displayName": "Player 10",
+  "requestTimeoutSeconds": 5
+}
+
+Đóng game, sửa file và mở lại để áp dụng.
+- localhost dùng khi API chạy trên chính máy chơi. API ở máy khác thì thay bằng URL/IP của máy server.
+- playerId phải có trong bảng players. Mặc định vẫn là 10; mỗi người chơi cần ID riêng. Bản sửa giữ cơ chế PlayerId hiện có, chưa thêm hệ thống đăng nhập.
+- displayName là tên dự phòng khi chưa lấy được tên người chơi từ leaderboard server.
+
+CHẠY API
+
+MySQL được cấu hình trong UnityGameAPI\appsettings.Local.json, mục ConnectionStrings.GameDatabase. File được bỏ qua bởi Git, được copy vào thư mục build API để chạy .exe, và không tự copy khi publish. Có thể dùng biến môi trường ConnectionStrings__GameDatabase thay thế. Cả cấu hình chạy http/https đều dùng cổng HTTP 9999 cho game.
+
+PowerShell:
+Set-Location 'D:\Workspace\Project\EternalSiegeGame2D\UnityGameAPI'
+dotnet build
+dotnet run --no-launch-profile
+
+Mặc định: http://localhost:9999.
+Muốn lắng nghe LAN, cấu hình trên máy API:
+$env:ASPNETCORE_URLS = 'http://0.0.0.0:9999'
+dotnet run --no-launch-profile
+
+Máy chơi dùng IP LAN server, không dùng 0.0.0.0. Cho phép cổng qua firewall nếu cần. Khi triển khai Internet, dùng URL HTTPS của server.
+
+Giữ các route GET/PUT /api/players/{playerId}/save, POST /api/scores, GET /api/leaderboard.
+Save cũ trong database vẫn đọc được, không cần xóa dữ liệu/migration phá hủy bảng. Leaderboard đọc trực tiếp game_results và players, không phụ thuộc giới hạn trong view v_leaderboard cũ.
+Triển khai API mới cùng code Unity mới. Build lại game sau khi Unity biên dịch xong.
+
+KIỂM TRA ĐÃ CHẠY
+
+- Toàn bộ Assets/Scripts biên dịch thành công với thư viện thật Unity 6000.0.73f1.
+- API build thành công, 0 cảnh báo, 0 lỗi.
+- 26 kiểm tra hành vi với source thực và lớp mô phỏng Unity/HTTP: offline, server-first Load/fallback, restart, retry, save đồng thời, revision, backup, lỗi đĩa, điểm cá nhân, chuyển leaderboard offline/online.
+- 26 kiểm tra HTTP/MySQL thực tế trên database kiểm thử riêng: retry, concurrency, save cũ, điểm, top 10 người chơi, điểm cao nhất mỗi người, xử lý bằng điểm và thứ hạng 1–10. API/database kiểm thử được dọn sau khi chạy.
+- Đã kiểm tra liên kết Save/Load và tham chiếu gameplay trong Main Menu/MainMap, gồm prefab GameManager. Không sửa scene hoặc thêm UI.
+- Chưa chạy Play Mode hoặc tạo bản player hoàn chỉnh: dự án đang mở trong Editor khác, Editor kiểm thử riêng gặp lỗi dịch vụ cấp phép headless. Compile không thay thế kiểm tra gameplay/hình ảnh trong Unity thực tế.
+
+CHẠY LẠI KIỂM TRA TỪ THƯ MỤC GỐC DỰ ÁN
+
+dotnet run --project Tests/OfflinePersistenceChecks/OfflinePersistenceChecks.csproj
+dotnet build UnityGameAPI/UnityGameAPI.csproj
+dotnet run --project Tests/ApiPersistenceChecks/ApiPersistenceChecks.csproj -- 'D:\Workspace\Project\EternalSiegeGame2D'
+
+Kiểm tra MySQL cần cấu hình local và tài khoản có quyền tạo/xóa database kiểm thử.
+
+KIỂM TRA BẢN BUILD TRONG UNITY
+
+1. Dùng hai scene Main Menu và MainMap.
+2. Tắt API, New Game, hoàn thành wave/chọn nâng cấp, Save, thoát game, mở lại và Load: dùng local.
+3. Offline mở leaderboard: chỉ có điểm cá nhân.
+4. Bật API, giữ game chạy để dữ liệu chờ tự gửi; leaderboard chỉ hiển thị top 10 người chơi, mỗi người một kết quả tốt nhất. Người chơi ngoài top 10 không xuất hiện trên bảng online.
+5. Load khi API hoạt động: lấy server và lưu bản sao local. Tắt API rồi Load: dùng local.
+6. Hoàn thành nhiều run offline, bật lại API: mỗi kết quả xuất hiện một lần.

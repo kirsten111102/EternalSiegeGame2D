@@ -10,7 +10,7 @@ public class MainMenu : MonoBehaviour
     {
         if (!CloudSaveClient.Instance.CanChangeScene)
         {
-            Debug.LogWarning("Wait for server requests / retry the pending score before New Game.");
+            Debug.LogWarning("Wait for the requested cloud load before New Game.");
             return;
         }
         Time.timeScale = 1f;

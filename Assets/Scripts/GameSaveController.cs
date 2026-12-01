@@ -24,7 +24,7 @@ public class GameSaveController : MonoBehaviour
         var cloud = CloudSaveClient.Instance;
         if (!cloud.IsReady || cloud.RunEnded)
         {
-            Debug.LogWarning("Cannot save: cloud run is not ready or is completed.");
+            Debug.LogWarning("Cannot save: run is not ready or is completed.");
             return;
         }
         if (saveSystem == null ||
@@ -120,7 +120,7 @@ public class GameSaveController : MonoBehaviour
             turrets = turretData
         };
 
-        saveSystem.SaveGame(data);
+        saveSystem.SaveGame(data, gameXP.CurrentLevel);
     }
 
     private void OnEnable()
@@ -192,23 +192,20 @@ public class GameSaveController : MonoBehaviour
 
     public static void RequestLoadGame(SaveSystem saveSystem)
     {
-        if (saveSystem == null)
+        CloudSaveClient.Instance.LoadGame(LoadCheckpointScene);
+    }
+
+    private static void LoadCheckpointScene(SaveData data)
+    {
+        if (data == null) return;
+        if (!SaveValidation.IsValid(data))
         {
-            Debug.LogWarning("Cannot load: SaveSystem is missing.");
+            Debug.LogError("Cannot load: Invalid checkpoint.");
             return;
         }
-        saveSystem.LoadGame(data =>
-        {
-            if (data == null) return; // The client already reports no save / HTTP errors.
-            if (data.turrets == null || data.coreHealth <= 0f || data.nextWaveNumber < 1 ||
-                !System.Guid.TryParse(data.runId, out System.Guid parsed) || parsed == System.Guid.Empty)
-            {
-                Debug.LogError("Cannot load: Invalid server checkpoint.");
-                return;
-            }
-            pendingLoadData = data;
-            SceneManager.LoadScene("MainMap", LoadSceneMode.Single);
-        });
+        pendingLoadData = data;
+        Time.timeScale = 0f;
+        SceneManager.LoadScene("MainMap", LoadSceneMode.Single);
     }
 
     private bool ApplySaveData(SaveData data)
@@ -329,6 +326,7 @@ public class GameSaveController : MonoBehaviour
 
         // 3. Điểm và Core.
         gameScore.SetScore(data.score);
+        CloudSaveClient.Instance.RecordPersonalScore(gameXP.CurrentLevel, data.score);
         crystalCore.RestoreHealth(data.coreHealth);
 
         // 4. Chỉ số và máu của từng Turret.
@@ -375,23 +373,17 @@ public class GameSaveController : MonoBehaviour
         }
         else
         {
-            Time.timeScale = 0f;
             var cloud = CloudSaveClient.Instance;
-            while (cloud.Busy) yield return null;
-
             bool ready = false;
-            bool finished = false;
-            cloud.BeginNewRun(ok => { ready = ok; finished = true; });
-            while (!finished) yield return null;
+            cloud.BeginNewRun(ok => ready = ok);
 
             if (!ready)
             {
-                ReturnToMenuAfterStartupFailure("Server initialization failed: " + cloud.Status);
+                ReturnToMenuAfterStartupFailure("Cannot initialize local run: " + cloud.Status);
                 yield break;
             }
 
-            // BeginNewRun reads the slot revision and creates a new run ID in memory.
-            // Keep the existing checkpoint until a manual save or a wave-completion autosave.
+            // Keep the previous checkpoint until the first save of this new run.
         }
 
         if (waveManager.NextWaveNumber > waveManager.TotalWaves)

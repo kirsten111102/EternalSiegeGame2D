@@ -31,10 +31,11 @@ public static class GamePersistenceEndpoints
                     return Results.NotFound(new { error = "Player does not exist." });
 
                 JsonElement? saveData = null;
+                string? operationId = null;
                 if (!reader.IsDBNull(1))
                 {
                     using var document = JsonDocument.Parse(reader.GetString(1));
-                    saveData = document.RootElement.Clone();
+                    (saveData, operationId) = ReadStoredCheckpoint(document.RootElement);
                 }
                 // An existing player with no save MUST receive HTTP 200, revision 0.
                 return Results.Ok(new
@@ -42,6 +43,7 @@ public static class GamePersistenceEndpoints
                     schemaVersion = 1,
                     revision = reader.GetInt64(0),
                     saveData,
+                    operationId,
                     isCompleted = reader.GetBoolean(2)
                 });
             }
@@ -56,6 +58,7 @@ public static class GamePersistenceEndpoints
             async Task<IResult> (long playerId, CheckpointWriteRequest request) =>
         {
             if (playerId <= 0 || request.SchemaVersion != 1 ||
+                request.OperationId == Guid.Empty ||
                 request.ExpectedRevision < 0 || request.ExpectedRevision == long.MaxValue ||
                 !ValidateSave(request.SaveData, out string runId))
                 return Results.BadRequest(new { error = "Invalid checkpoint." });
@@ -69,13 +72,32 @@ public static class GamePersistenceEndpoints
                 if (!await LockPlayer(db, tx, playerId))
                     return Results.NotFound(new { error = "Player does not exist." });
 
-                long revision;
+                long revision = 0;
+                JsonElement? previousSave = null;
+                string? previousOperation = null;
                 await using (var read = Command(db, tx,
-                    "SELECT revision FROM player_checkpoints WHERE player_id = @playerId FOR UPDATE;",
+                    "SELECT revision, save_json FROM player_checkpoints WHERE player_id = @playerId FOR UPDATE;",
                     ("@playerId", playerId)))
                 {
-                    object? value = await read.ExecuteScalarAsync();
-                    revision = value == null || value == DBNull.Value ? 0 : Convert.ToInt64(value);
+                    await using var reader = await read.ExecuteReaderAsync();
+                    if (await reader.ReadAsync())
+                    {
+                        revision = reader.GetInt64(0);
+                        using var document = JsonDocument.Parse(reader.GetString(1));
+                        (previousSave, previousOperation) = ReadStoredCheckpoint(document.RootElement);
+                    }
+                }
+
+                string operationId = request.OperationId.ToString("D");
+                if (previousOperation == operationId)
+                {
+                    // Retry after a lost response: return the original acknowledgement
+                    // without incrementing revision or reopening a completed run.
+                    if (revision != request.ExpectedRevision + 1 || previousSave == null ||
+                        !JsonElement.DeepEquals(previousSave.Value, request.SaveData))
+                        return Results.Conflict(new { error = "Operation ID was reused with different data.", revision });
+                    await tx.CommitAsync();
+                    return Results.Ok(new { revision, operationId });
                 }
                 if (revision != request.ExpectedRevision)
                     return Results.Conflict(new { error = "Checkpoint changed. Load again.", revision });
@@ -91,14 +113,15 @@ public static class GamePersistenceEndpoints
                         revision = @revision, run_id = @runId,
                         save_json = @json, updated_at = UTC_TIMESTAMP(6);
                     """, ("@playerId", playerId), ("@revision", nextRevision),
-                    ("@runId", runId), ("@json", request.SaveData.GetRawText())))
+                    ("@runId", runId), ("@json", JsonSerializer.Serialize(new
+                    { operationId, saveData = request.SaveData }))))
                 {
                     await write.ExecuteNonQueryAsync();
                 }
                 await tx.CommitAsync();
-                return Results.Ok(new { revision = nextRevision });
+                return Results.Ok(new { revision = nextRevision, operationId });
             }
-            catch (MySqlException exception)
+            catch (Exception exception) when (exception is MySqlException or JsonException)
             {
                 app.Logger.LogError(exception, "Unable to save checkpoint for {PlayerId}.", playerId);
                 return Results.Problem("Unable to save checkpoint.", statusCode: 500);
@@ -171,6 +194,16 @@ public static class GamePersistenceEndpoints
         return command;
     }
 
+    // Legacy save_json rows contain SaveData directly. New rows wrap the same
+    // payload with an operation ID; no destructive database migration is required.
+    internal static (JsonElement Data, string? OperationId) ReadStoredCheckpoint(JsonElement root)
+    {
+        if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("saveData", out var data) &&
+            root.TryGetProperty("operationId", out var operation) && operation.ValueKind == JsonValueKind.String)
+            return (data.Clone(), operation.GetString());
+        return (root.Clone(), null);
+    }
+
     private static async Task<bool> LockPlayer(MySqlConnection db, MySqlTransaction tx, long playerId)
     {
         await using var command = Command(db, tx,
@@ -232,6 +265,7 @@ public static class GamePersistenceEndpoints
 
 public sealed class CheckpointWriteRequest
 {
+    public Guid OperationId { get; set; }
     public int SchemaVersion { get; set; }
     public long ExpectedRevision { get; set; } = -1;
     public JsonElement SaveData { get; set; }

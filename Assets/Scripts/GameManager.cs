@@ -63,7 +63,7 @@ public class GameManager : MonoBehaviour
     {
         if (!CloudSaveClient.Instance.CanChangeScene)
         {
-            Debug.LogWarning("Wait for server requests / retry the pending score before restarting.");
+            Debug.LogWarning("Wait for the requested cloud load before restarting.");
             return;
         }
         Time.timeScale = 1f;

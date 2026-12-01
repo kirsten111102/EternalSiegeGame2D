@@ -1,10 +1,11 @@
 using System;
 using System.Collections;
+using System.IO;
 using System.Text;
 using UnityEngine;
 using UnityEngine.Networking;
 
-// Created automatically. Do not attach this to scene objects.
+// One persistent owner for local storage and background network work.
 public class CloudSaveClient : MonoBehaviour
 {
     private static CloudSaveClient instance;
@@ -12,217 +13,448 @@ public class CloudSaveClient : MonoBehaviour
     {
         get
         {
-            if (instance == null)
-                new GameObject("CloudSaveClient").AddComponent<CloudSaveClient>();
+            if (instance == null) new GameObject("CloudSaveClient").AddComponent<CloudSaveClient>();
             return instance;
         }
     }
 
-    public bool Busy { get; private set; }
+    public static event Action ScoreUploaded;
+    public bool Busy => syncing || loadingCloud;
     public bool IsReady { get; private set; }
-    public bool NeedsReload { get; private set; }
     public bool RunEnded { get; private set; }
     public string RunId { get; private set; }
-    public long Revision { get; private set; }
-    public string Status { get; private set; } = "Chưa kết nối server.";
-    public bool CanChangeScene => !Busy && pendingScore == null;
+    public long Revision => store.State.serverRevision;
+    public string Status { get; private set; }
+    public bool CanChangeScene => !loadingCloud;
+    public bool HasLocalSave => store != null && store.HasCheckpoint;
+    public int PendingScoreCount => store.State.pendingScores.Count;
+    public string LocalSavePath => store.Path;
+    public bool LoadingCloud => loadingCloud;
 
-    private ScoreRequest pendingScore;
-    private bool postingScore;
-    private string ScoreKey => "eternal_siege.pending_score.v1." +
-        ServerConfig.ApiBaseUrl + "." + ServerConfig.PlayerId;
-    private string SaveUrl => ServerConfig.ApiBaseUrl.TrimEnd('/') +
-        "/players/" + ServerConfig.PlayerId + "/save";
+    private LocalSaveStore store;
+    private bool syncing;
+    private bool loadingCloud;
+    private bool networkFailed;
+    private float nextSyncAt;
+    private float retryDelay = 5f;
+    private string SaveUrl => ServerConfig.ApiBaseUrl + "/players/" + ServerConfig.PlayerId + "/save";
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-    private static void ResetStatics() { instance = null; }
+    private static void ResetStatics() { instance = null; ScoreUploaded = null; }
+
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+    private static void Bootstrap() { var client = Instance; }
 
     private void Awake()
     {
         if (instance != null && instance != this) { Destroy(gameObject); return; }
         instance = this;
         DontDestroyOnLoad(gameObject);
-        if (PlayerPrefs.HasKey(ScoreKey))
+        store = new LocalSaveStore(Path.Combine(ServerConfig.ProfileDirectory, "savegame.json"));
+        Status = store.ReadWarning ?? (HasLocalSave ? "Đã có checkpoint trên máy." : "Sẵn sàng chơi offline.");
+        MigratePendingScore();
+        SeedPersonalScore();
+    }
+
+    private IEnumerator Start()
+    {
+        while (true)
         {
-            pendingScore = Parse<ScoreRequest>(PlayerPrefs.GetString(ScoreKey));
-            if (pendingScore != null) RetryPendingScore();
-            else Report("Không đọc được điểm chờ gửi trong PlayerPrefs.");
+            if (!loadingCloud && Time.unscaledTime >= nextSyncAt)
+            {
+                syncing = true;
+                networkFailed = false;
+                yield return SyncOnce();
+                syncing = false;
+                retryDelay = networkFailed ? Mathf.Min(retryDelay * 2f, 60f) : 5f;
+                nextSyncAt = Time.unscaledTime + (networkFailed ? retryDelay : 15f);
+            }
+            yield return new WaitForSecondsRealtime(1f);
         }
     }
 
     public void BeginNewRun(Action<bool> onReady)
     {
-        if (!CanRead()) { onReady(false); return; }
-        StartCoroutine(ReadSlot(false, data => onReady(IsReady)));
+        // Starting a run does not delete the previous checkpoint or wait for HTTP.
+        RunId = Guid.NewGuid().ToString("D");
+        IsReady = true;
+        RunEnded = false;
+        Report("Trận mới sẵn sàng. Checkpoint sẽ được lưu trên máy.");
+        onReady?.Invoke(true);
+    }
+
+    public void SaveGame(SaveData data, int level = 1)
+    {
+        if (!IsReady || RunEnded || !SaveValidation.IsValid(data) || data.runId != RunId)
+        {
+            Report("Không thể lưu: checkpoint không hợp lệ hoặc trận đã kết thúc.");
+            return;
+        }
+        var snapshot = LocalSaveStore.Clone(data);
+        if (!Commit(state =>
+        {
+            state.checkpoint = snapshot;
+            state.saveId = Guid.NewGuid().ToString("D");
+            state.dirty = true;
+            UpdatePersonalBest(state, level, data.score);
+        })) return;
+        Report("Đã lưu trên máy. Đang đồng bộ server khi kết nối được.");
+        RequestSync();
     }
 
     public void LoadGame(Action<SaveData> onLoaded)
     {
-        if (!CanRead()) { onLoaded(null); return; }
-        StartCoroutine(ReadSlot(true, onLoaded));
+        // The existing Load button always tries the server, with a bounded timeout.
+        // A failed request falls back to the durable local checkpoint below.
+        LoadCloudGame(onLoaded);
     }
 
-    private bool CanRead()
+    public void LoadLocalGame(Action<SaveData> onLoaded)
     {
-        if (ServerConfig.PlayerId <= 0)
+        if (loadingCloud || !HasLocalSave)
         {
-            Report("Điền PlayerId trong ServerConfig.cs bằng ID có thật trong MySQL.");
-            return false;
+            Report(loadingCloud ? "Đang tải bản server." : "Chưa có checkpoint local có thể tiếp tục.");
+            onLoaded?.Invoke(null);
+            return;
         }
-        if (!CanChangeScene)
-        {
-            Report("Đang gửi dữ liệu hoặc còn điểm chưa gửi. Hãy chờ / Retry Pending Score.");
-            return false;
-        }
-        return true;
+        Activate(store.State.checkpoint);
+        Report("Đã tải checkpoint từ máy.");
+        onLoaded?.Invoke(LocalSaveStore.Clone(store.State.checkpoint));
     }
 
-    private IEnumerator ReadSlot(bool load, Action<SaveData> onLoaded)
+    public void LoadCloudGame(Action<SaveData> onLoaded)
     {
-        Busy = true;
-        // New-run failures must never inherit the previous run's ready state.
-        if (!load) IsReady = false;
-        Report(load ? "Đang tải checkpoint..." : "Đang chuẩn bị trận mới...");
-        using UnityWebRequest request = UnityWebRequest.Get(SaveUrl);
-        request.timeout = 15;
-        yield return request.SendWebRequest();
-        if (request.result != UnityWebRequest.Result.Success)
+        if (loadingCloud) { onLoaded?.Invoke(null); return; }
+        loadingCloud = true;
+        StartCoroutine(ReadCloudForLoad(onLoaded));
+    }
+
+    private IEnumerator ReadCloudForLoad(Action<SaveData> onLoaded)
+    {
+        while (syncing) yield return null;
+        string before = store.State.saveId;
+        Report("Đang tải server... Nếu lỗi sẽ dùng checkpoint local.");
+        CloudSaveResponse remote = null;
+        yield return ReadRemote(value => remote = value);
+        SaveData loaded = null;
+        if (remote != null && remote.isCompleted && remote.saveData != null)
         {
-            Busy = false;
-            ReportError(request);
-            onLoaded(null);
-            yield break;
+            Commit(state =>
+            {
+                if (!state.completedRuns.Contains(remote.saveData.runId)) state.completedRuns.Add(remote.saveData.runId);
+                if (state.checkpoint != null && state.checkpoint.runId == remote.saveData.runId)
+                    state.dirty = false;
+            });
         }
-        CloudSaveResponse response = Parse<CloudSaveResponse>(request.downloadHandler.text);
-        if (response == null || response.revision < 0 || response.schemaVersion != 1)
+        if (remote != null && !remote.isCompleted && SaveValidation.IsValid(remote.saveData) &&
+            !store.State.completedRuns.Contains(remote.saveData.runId) && before == store.State.saveId)
         {
-            Busy = false;
-            Report("Checkpoint có phiên bản không được hỗ trợ hoặc dữ liệu không hợp lệ.");
-            onLoaded(null);
-            yield break;
+            // Retain the complete local state before an explicit cloud replacement.
+            if (BackupLocal() && Commit(state =>
+            {
+                state.checkpoint = remote.saveData;
+                state.saveId = ValidOperationId(remote.operationId);
+                state.serverRevision = remote.revision;
+                state.dirty = false;
+                state.conflict = false;
+                state.upload = null;
+            }))
+            {
+                loaded = LocalSaveStore.Clone(store.State.checkpoint);
+                Report("Đã tải server và lưu bản sao trên máy.");
+            }
         }
-        if (load && (response.saveData == null || response.isCompleted ||
-            response.saveData.turrets == null || response.saveData.coreHealth <= 0f ||
-            response.saveData.nextWaveNumber < 1 ||
-            !Guid.TryParseExact(response.saveData.runId, "D", out Guid parsed) || parsed == Guid.Empty))
+        if (loaded == null && HasLocalSave)
         {
-            Busy = false;
-            Report(response.isCompleted ? "Trận này đã kết thúc. Hãy chọn New Game." :
-                "Chưa có checkpoint hợp lệ trên server.");
-            onLoaded(null);
-            yield break;
+            loaded = LocalSaveStore.Clone(store.State.checkpoint);
+            Report("Không tải được checkpoint server phù hợp. Đã dùng bản local.");
         }
-        Revision = response.revision;
-        RunId = load ? response.saveData.runId : Guid.NewGuid().ToString("D");
-        IsReady = true;
-        NeedsReload = false;
+        else if (loaded == null)
+            Report("Chưa có checkpoint có thể tiếp tục. Bạn vẫn có thể chọn New Game.");
+        loadingCloud = false;
+        if (loaded != null) Activate(loaded);
+        onLoaded?.Invoke(loaded);
+    }
+
+    private void Activate(SaveData data)
+    {
+        RunId = data.runId;
         RunEnded = false;
-        Busy = false;
-        Report(load ? "Đã tải checkpoint từ server." : "Trận mới đã sẵn sàng.");
-        onLoaded(load ? response.saveData : null);
-    }
-
-    public void SaveGame(SaveData data)
-    {
-        if (!IsReady || RunEnded || data == null || data.runId != RunId)
-        {
-            Report("Không thể lưu: trận chưa sẵn sàng hoặc đã kết thúc.");
-            return;
-        }
-        if (NeedsReload)
-        {
-            Report("Lần lưu trước chưa xác nhận / xung đột. Load lại server trước khi lưu tiếp.");
-            return;
-        }
-        if (Busy || pendingScore != null)
-        {
-            Report("Đang gửi dữ liệu. Hãy chờ yêu cầu hiện tại hoàn tất rồi lưu lại.");
-            return;
-        }
-        // Serialize immediately: this is a snapshot, not a reference to mutable gameplay state.
-        var body = new CloudSaveRequest { expectedRevision = Revision, saveData = data };
-        StartCoroutine(WriteSave(JsonUtility.ToJson(body)));
-    }
-
-    private IEnumerator WriteSave(string json)
-    {
-        Busy = true;
-        long expected = Revision;
-        Report("Đang lưu checkpoint...");
-        using UnityWebRequest request = JsonRequest(SaveUrl, "PUT", json);
-        yield return request.SendWebRequest();
-        var acknowledgement = request.result == UnityWebRequest.Result.Success
-            ? Parse<SaveAcknowledgement>(request.downloadHandler.text) : null;
-        if (acknowledgement != null && acknowledgement.revision == expected + 1)
-        {
-            Revision = acknowledgement.revision;
-            Report("Đã lưu trên server. Revision " + Revision);
-        }
-        else
-        {
-            // A timeout can happen AFTER the database commits. Do not guess the revision,
-            // silently refresh it and overwrite, or present this operation as successful.
-            NeedsReload = true;
-            ReportError(request);
-            Report("Chưa xác nhận được checkpoint. Cần Load lại trước lần lưu tiếp theo.");
-        }
-        Busy = false;
+        IsReady = true;
     }
 
     public void SubmitResult(int level, int score)
     {
-        if (!IsReady || string.IsNullOrEmpty(RunId) || level < 1 || level > 99 || score < 0)
+        EnqueueResult(new ScoreRequest
         {
-            Report("Không thể gửi kết quả: dữ liệu trận không hợp lệ.");
-            return;
+            playerId = ServerConfig.PlayerId, runId = RunId, level = level, score = score
+        });
+    }
+
+    public void EnqueueResult(ScoreRequest result)
+    {
+        if (!SaveValidation.IsValid(result) || result.playerId != ServerConfig.PlayerId)
+        { Report("Không thể lưu kết quả: dữ liệu không hợp lệ."); return; }
+        if (store.State.completedRuns.Contains(result.runId)) { RequestSync(); return; }
+        if (!Commit(state =>
+        {
+            state.pendingScores.Add(LocalSaveStore.Clone(result));
+            UpdatePersonalBest(state, result.level, result.score);
+            state.completedRuns.Add(result.runId);
+            if (state.checkpoint != null && state.checkpoint.runId == result.runId) state.dirty = false;
+            // Keep an in-flight request until its outcome is known, even if the run
+            // just ended. Sync sends it before the final result, in order.
+        })) return;
+        if (result.runId == RunId) RunEnded = true;
+        Report("Đã lưu điểm trên máy. Sẽ gửi leaderboard khi kết nối được server.");
+        RequestSync();
+    }
+
+    public void RetryPendingScore() => RequestSync();
+    public void RequestSync() { retryDelay = 5f; nextSyncAt = 0f; }
+    private void OnApplicationFocus(bool focused) { if (focused) RequestSync(); }
+
+    private IEnumerator SyncOnce()
+    {
+        if (ServerConfig.PlayerId <= 0) yield break;
+        if (store.State.serverRevision < 0 || store.State.conflict)
+        {
+            yield return ReconcileRevision();
+            if (networkFailed || store.State.serverRevision < 0 || store.State.conflict) yield break;
         }
-        if (RunEnded) { RetryPendingScore(); return; }
-        RunEnded = true;
-        pendingScore = new ScoreRequest
+
+        yield return UploadPendingCheckpoint();
+        if (networkFailed) yield break;
+        if (store.State.conflict && !loadingCloud)
         {
-            playerId = ServerConfig.PlayerId,
-            runId = RunId,
-            level = level,
-            score = score
+            // Save means keep this local snapshot on both stores. Resolve a stale
+            // cloud revision automatically, retaining a backup, then retry once.
+            yield return ReconcileRevision();
+            if (!networkFailed && !store.State.conflict) yield return UploadPendingCheckpoint();
+        }
+        if (networkFailed) yield break;
+
+        // Scores from multiple offline runs survive restarting and scene changes.
+        while (store.State.pendingScores.Count > 0)
+        {
+            var score = LocalSaveStore.Clone(store.State.pendingScores[0]);
+            using (var request = JsonRequest(ServerConfig.ApiBaseUrl + "/scores", "POST", JsonUtility.ToJson(score)))
+            {
+                yield return request.SendWebRequest();
+                if (request.result == UnityWebRequest.Result.Success)
+                {
+                    if (!Commit(state => state.pendingScores.RemoveAll(item =>
+                        item.runId == score.runId && item.playerId == score.playerId))) yield break;
+                    Report("Đã đồng bộ điểm lên leaderboard.");
+                    ScoreUploaded?.Invoke();
+                }
+                else if (request.responseCode == 400 || request.responseCode == 409)
+                {
+                    // Preserve rejected data for diagnosis without blocking later runs.
+                    if (!Commit(state =>
+                    {
+                        state.rejectedScores.Add(score);
+                        state.pendingScores.RemoveAll(item => item.runId == score.runId);
+                    })) yield break;
+                    Report("Server từ chối một kết quả. Đã giữ kết quả trong file local để kiểm tra.");
+                }
+                else { NetworkError(request); yield break; }
+            }
+        }
+    }
+
+    private IEnumerator UploadCheckpoint()
+    {
+        var upload = LocalSaveStore.Clone(store.State.upload);
+        using (var request = JsonRequest(SaveUrl, "PUT", JsonUtility.ToJson(upload)))
+        {
+            yield return request.SendWebRequest();
+            var ack = request.result == UnityWebRequest.Result.Success
+                ? Parse<SaveAcknowledgement>(request.downloadHandler.text) : null;
+            if (ack != null && ack.operationId == upload.operationId && ack.revision == upload.expectedRevision + 1)
+            {
+                if (!Commit(state =>
+                {
+                    state.serverRevision = ack.revision;
+                    if (state.saveId == upload.operationId) state.dirty = false;
+                    if (state.upload != null && state.upload.operationId == upload.operationId) state.upload = null;
+                })) yield break;
+                Report(store.State.dirty ? "Đã đồng bộ bản trước. Bản local mới đang chờ gửi." :
+                    "Đã lưu trên máy và đồng bộ server.");
+            }
+            else if (request.responseCode == 409)
+            {
+                Commit(state => state.conflict = true);
+                Report("Đã lưu local. Đang cập nhật phiên bản server để đồng bộ lại.");
+            }
+            else NetworkError(request);
+        }
+    }
+
+    private IEnumerator UploadPendingCheckpoint()
+    {
+        if (store.State.conflict || (store.State.upload == null && !store.State.dirty)) yield break;
+        if (store.State.upload == null && !Commit(state =>
+        {
+            state.upload = new CloudSaveRequest
+            {
+                operationId = state.saveId,
+                expectedRevision = state.serverRevision,
+                saveData = LocalSaveStore.Clone(state.checkpoint)
+            };
+        })) yield break;
+        yield return UploadCheckpoint();
+    }
+
+    private IEnumerator ReconcileRevision()
+    {
+        CloudSaveResponse remote = null;
+        yield return ReadRemote(value => remote = value);
+        if (remote == null) yield break;
+        bool replacing = store.State.dirty || store.State.upload != null;
+        if (replacing && remote.saveData != null)
+        {
+            string archive = Path.Combine(ServerConfig.ProfileDirectory,
+                "cloud-before-replace-" + Guid.NewGuid().ToString("N") + ".json");
+            if (!AtomicJsonFile.TryWrite(archive, remote, out string error))
+            {
+                networkFailed = true;
+                Report("Không tạo được bản dự phòng server: " + error);
+                yield break;
+            }
+        }
+        if (!Commit(state =>
+        {
+            state.serverRevision = remote.revision;
+            state.conflict = false;
+            // An uncertain request reaches this path only after a real 409. Its
+            // latest local replacement gets a fresh operation ID and a fresh CAS.
+            if (replacing)
+            {
+                state.upload = null;
+                if (state.dirty) state.saveId = Guid.NewGuid().ToString("D");
+            }
+            if (state.checkpoint == null && remote.saveData != null)
+            {
+                state.checkpoint = remote.saveData;
+                state.saveId = ValidOperationId(remote.operationId);
+            }
+            if (remote.isCompleted && remote.saveData != null)
+            {
+                if (!state.completedRuns.Contains(remote.saveData.runId)) state.completedRuns.Add(remote.saveData.runId);
+                if (state.checkpoint != null && state.checkpoint.runId == remote.saveData.runId) state.dirty = false;
+            }
+        })) networkFailed = true;
+    }
+
+    public void RecordPersonalScore(int level, int score, string playerName = null)
+    {
+        if (score < 0 || level < 1 || level > 99) return;
+        bool better = score > store.State.personalBestScore ||
+            (score == store.State.personalBestScore && level > store.State.personalBestLevel);
+        bool renamed = !string.IsNullOrWhiteSpace(playerName) && playerName != store.State.playerName;
+        if (!better && !renamed) return;
+        Commit(state =>
+        {
+            UpdatePersonalBest(state, level, score);
+            if (renamed) state.playerName = playerName;
+        });
+    }
+
+    public LeaderboardResponse GetPersonalLeaderboard()
+    {
+        return new LeaderboardResponse
+        {
+            attempts = new[] { new LeaderboardEntry
+            {
+                playerId = ServerConfig.PlayerId,
+                rank = 1,
+                name = string.IsNullOrWhiteSpace(store.State.playerName) ? ServerConfig.DisplayName : store.State.playerName,
+                level = Math.Max(1, store.State.personalBestLevel),
+                score = store.State.personalBestScore
+            } }
         };
-        // Small local outbox: retry the identical final result after a timeout or restart.
-        // PlayerPrefs is storage for retry, not authentication or anti-cheat protection.
-        PlayerPrefs.SetString(ScoreKey, JsonUtility.ToJson(pendingScore));
-        PlayerPrefs.Save();
-        RetryPendingScore();
     }
 
-    public void RetryPendingScore()
+    private static void UpdatePersonalBest(LocalSaveState state, int level, int score)
     {
-        if (pendingScore != null && !postingScore)
-            StartCoroutine(PostPendingScore());
+        if (score > state.personalBestScore || (score == state.personalBestScore && level > state.personalBestLevel))
+        {
+            state.personalBestScore = Math.Max(0, score);
+            state.personalBestLevel = Math.Min(99, Math.Max(1, level));
+        }
     }
 
-    private IEnumerator PostPendingScore()
+    private void SeedPersonalScore()
     {
-        postingScore = true;
-        // Finish any in-flight checkpoint before closing the run on the server.
-        while (Busy) yield return null;
-        Busy = true;
-        Report("Đang gửi điểm cuối trận...");
-        using UnityWebRequest request = JsonRequest(
-            ServerConfig.ApiBaseUrl.TrimEnd('/') + "/scores", "POST", JsonUtility.ToJson(pendingScore));
-        yield return request.SendWebRequest();
-        if (request.result == UnityWebRequest.Result.Success)
-        {
-            pendingScore = null;
-            PlayerPrefs.DeleteKey(ScoreKey);
-            PlayerPrefs.Save();
-            Report("Đã lưu điểm cuối trận trên server.");
-        }
-        else
-        {
-            ReportError(request);
-            Report("Điểm vẫn đang chờ gửi. Nhấn Retry Pending Score sau khi sửa lỗi kết nối.");
-        }
-        Busy = false;
-        postingScore = false;
+        // Migrate profiles created before personal records were retained separately
+        // from the upload queue. A queued result remains personal after upload.
+        var copy = LocalSaveStore.Clone(store.State);
+        if (copy.checkpoint != null) UpdatePersonalBest(copy, 1, copy.checkpoint.score);
+        foreach (var score in copy.pendingScores) UpdatePersonalBest(copy, score.level, score.score);
+        foreach (var score in copy.rejectedScores) UpdatePersonalBest(copy, score.level, score.score);
+        if (copy.personalBestScore != store.State.personalBestScore || copy.personalBestLevel != store.State.personalBestLevel)
+            Commit(state => { state.personalBestScore = copy.personalBestScore; state.personalBestLevel = copy.personalBestLevel; });
     }
+
+    private IEnumerator ReadRemote(Action<CloudSaveResponse> onRead)
+    {
+        using (var request = UnityWebRequest.Get(SaveUrl))
+        {
+            request.timeout = ServerConfig.RequestTimeoutSeconds;
+            yield return request.SendWebRequest();
+            if (request.result != UnityWebRequest.Result.Success)
+            { NetworkError(request); onRead(null); yield break; }
+            var response = Parse<CloudSaveResponse>(request.downloadHandler.text);
+            // Unity can materialize an empty inline object for JSON null. Revision
+            // zero is the API's explicit representation of a slot with no checkpoint.
+            if (response != null && response.revision == 0) response.saveData = null;
+            if (response == null || response.schemaVersion != 1 || response.revision < 0 ||
+                response.revision == long.MaxValue ||
+                (response.revision > 0 && !SaveValidation.IsValid(response.saveData)))
+            {
+                networkFailed = true;
+                Report("Dữ liệu server không hợp lệ. Save local vẫn được giữ.");
+                onRead(null);
+                yield break;
+            }
+            onRead(response);
+        }
+    }
+
+    private bool BackupLocal()
+    {
+        if (store.State.checkpoint == null) return true;
+        string path = Path.Combine(ServerConfig.ProfileDirectory,
+            "local-before-cloud-" + Guid.NewGuid().ToString("N") + ".json");
+        if (AtomicJsonFile.TryWrite(path, store.State, out string error)) return true;
+        Report("Không tạo được bản dự phòng local: " + error);
+        return false;
+    }
+
+    private bool Commit(Action<LocalSaveState> change)
+    {
+        if (store.Commit(change, out string error)) return true;
+        Report("Không ghi được file local: " + error);
+        return false;
+    }
+
+    private void MigratePendingScore()
+    {
+        string key = "eternal_siege.pending_score.v1." + ServerConfig.ApiBaseUrl + "." + ServerConfig.PlayerId;
+        if (!PlayerPrefs.HasKey(key)) return;
+        var score = Parse<ScoreRequest>(PlayerPrefs.GetString(key));
+        if (!SaveValidation.IsValid(score)) return;
+        bool saved = store.State.completedRuns.Contains(score.runId) || Commit(state =>
+        {
+            state.pendingScores.Add(score);
+            state.completedRuns.Add(score.runId);
+        });
+        if (saved) { PlayerPrefs.DeleteKey(key); PlayerPrefs.Save(); }
+    }
+
+    private static string ValidOperationId(string value) =>
+        Guid.TryParse(value, out Guid id) && id != Guid.Empty ? id.ToString("D") : Guid.NewGuid().ToString("D");
 
     private static UnityWebRequest JsonRequest(string url, string method, string json)
     {
@@ -230,30 +462,22 @@ public class CloudSaveClient : MonoBehaviour
         request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(json));
         request.downloadHandler = new DownloadHandlerBuffer();
         request.SetRequestHeader("Content-Type", "application/json");
-        request.timeout = 15;
+        request.timeout = ServerConfig.RequestTimeoutSeconds;
         return request;
     }
 
-    private T Parse<T>(string json) where T : class
+    private static T Parse<T>(string json) where T : class
     {
         try { return JsonUtility.FromJson<T>(json); }
-        catch (Exception exception) { Report("JSON không hợp lệ: " + exception.Message); return null; }
+        catch (Exception) { return null; }
     }
 
-    private void ReportError(UnityWebRequest request)
+    private void NetworkError(UnityWebRequest request)
     {
-        Report(
-            "\nMethod: " + request.method +
-            "\nURL: " + request.url +
-            "\nHTTP Code: " + request.responseCode +
-            "\nError: " + request.error +
-            "\nResponse: " + request.downloadHandler?.text
-        );
+        networkFailed = true;
+        Report("Chưa kết nối được server (HTTP " + request.responseCode +
+            "). Game dùng local; dữ liệu chờ sẽ tự gửi lại.");
     }
 
-    private void Report(string message)
-    {
-        Status = message;
-        Debug.Log("[Cloud] " + message);
-    }
+    private void Report(string message) { Status = message; Debug.Log("[Save] " + message); }
 }
